@@ -2,9 +2,15 @@ import os
 import re
 import html
 import json
-from difflib import SequenceMatcher
-from urllib.parse import urljoin
+import hashlib
+import math
+import threading
+import time
+from collections import Counter
+from difflib import SequenceMatcher, get_close_matches
+from urllib.parse import quote, urljoin, urlparse
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
@@ -29,6 +35,116 @@ LIVAT_LOGO_URL = (
 )
 
 DATA_FILE = "livli_search_data_clean.csv"
+
+
+# ------------------------------------------------------------
+# SEARCH SUGGESTIONS: CONFIG (feature flag, thresholds, limits)
+# ------------------------------------------------------------
+def _env_flag(name, default=True):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in ("0", "false", "off", "no")
+
+
+def _env_number(name, default, cast=int, low=None, high=None):
+    """Read a numeric setting; fall back to the default if it is missing or invalid."""
+    try:
+        value = cast(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return default
+    if low is not None:
+        value = max(low, value)
+    if high is not None:
+        value = min(high, value)
+    return value
+
+
+SUGGESTIONS_CONFIG = {
+    # Feature flag. Turn off with:  LIVAT_SUGGESTIONS=0
+    "enabled": _env_flag("LIVAT_SUGGESTIONS", True),
+    # Stop once this many suggestions are found.
+    "limit": _env_number("LIVAT_SUGGESTION_LIMIT", 5, int, 1, 10),
+    # Trigger when primary search has fewer results than this ...
+    "min_results": _env_number("LIVAT_MIN_RESULTS", 1, int, 0),
+    # ... or when its best score is below this (see search_data scoring).
+    "min_top_score": _env_number("LIVAT_MIN_TOP_SCORE", 20, int, 0),
+    # Tier 1: minimum spelling similarity (0-1) to suggest a name.
+    "fuzzy_min": 0.75,
+    # Offer "Did you mean ...?" only when the best similarity is this high.
+    "corrected_min": 0.80,
+    # Pages with these content_status values are not suggested.
+    "inactive_statuses": {
+        "error", "failed", "not_found", "404", "empty", "inactive", "closed",
+    },
+    # Only these categories are suggested (shops and restaurants).
+    "categories": ("Shops", "Food & Drink"),
+    # False (default): nearby / popular / featured pages are the LAST fallback
+    # and are used only when nothing relevant was found. True: also use them
+    # to fill leftover slots after relevant suggestions.
+    "pad_with_popular": False,
+    # Optional visitor coordinates. Set these only from an approved location source.
+    "user_lat": os.getenv("LIVAT_USER_LAT", "").strip(),
+    "user_lon": os.getenv("LIVAT_USER_LON", "").strip(),
+    # Maximum distance for the nearby tier.
+    "nearby_radius_km": _env_number("LIVAT_NEARBY_RADIUS_KM", 10.0, float, 0.1),
+}
+
+LOG_FILE = os.path.join("search_logs", "events.jsonl")
+
+
+def log_event(event, **fields):
+    """Append one analytics event (JSON line). Never breaks the app."""
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        record = {"ts": round(time.time(), 3), "event": event, **fields}
+        with open(LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def click_counts():
+    """How often each URL was clicked from suggestions (used for POPULAR)."""
+    counts = Counter()
+    try:
+        with open(LOG_FILE, encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if item.get("event") == "suggestion_click" and item.get("url"):
+                    counts[item["url"]] += 1
+    except OSError:
+        pass
+    return counts
+
+
+# Click-through: suggestion links go through ?go=<url> so the click is
+# logged, then the visitor is sent on to the real page.
+_go_url = str(st.query_params.get("go", "")).strip()
+if _go_url:
+    _allowed = urlparse(SITE_URL).netloc
+    if urlparse(_go_url).scheme in ("http", "https") and urlparse(_go_url).netloc == _allowed:
+        log_event(
+            "suggestion_click",
+            url=_go_url,
+            query=str(st.query_params.get("sq", "")),
+            reason=str(st.query_params.get("r", "")),
+            tier=str(st.query_params.get("t", "")),
+        )
+        _target = json.dumps(_go_url)
+        components.html(
+            f"<script>try{{window.top.location.replace({_target});}}"
+            f"catch(e){{window.location.replace({_target});}}</script>",
+            height=0,
+        )
+        st.markdown(f"Opening the page... [Continue]({_go_url})")
+    else:
+        st.error("That link is not allowed.")
+    st.stop()
 
 
 def _img(photo_id, width=700):
@@ -337,7 +453,8 @@ def load_data():
 # ------------------------------------------------------------
 def norm(value):
     """Convert text into lowercase searchable words."""
-    return re.sub(r"[^a-z0-9]+", " ", str(value).lower()).strip()
+    text = str(value).lower().replace("'", "").replace("\u2019", "")
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
 
 
 def title_of(row):
@@ -410,33 +527,43 @@ def shop_categories(title):
     return ["Other"]
 
 
+def _has_any(text, terms, exact=()):
+    """True if a WORD in `text` starts with one of `terms` ('tea' no longer
+    matches 'steak'). Terms listed in `exact` must match the whole word."""
+    for word in text.split():
+        for term in terms:
+            if word == term or (term not in exact and word.startswith(term)):
+                return True
+    return False
+
+
 def food_subcategory(title, content=""):
     text = norm(title + " " + content)
-    if any(w in text for w in ["costa", "coffee", "cafe", "café"]):
+    if _has_any(text, ["costa", "coffee", "cafe", "caf", "espresso", "latte"]):
         return "Coffee"
-    if "tea" in text:
+    if _has_any(text, ["tea"], exact=["tea"]) or "teas" in text.split():
         return "Tea"
-    if any(w in text for w in ["juice", "smoothie"]):
+    if _has_any(text, ["juice", "smoothie"]):
         return "Juice"
     return "Food"
 
 
 def service_subcategory(title, content=""):
     text = norm(title + " " + content)
-    if any(w in text for w in ["bank", "financial", "atm"]):
+    if _has_any(text, ["bank", "financial", "atm"], exact=["atm"]):
         return "Banking"
-    if any(w in text for w in ["mobile", "phone", "technology", "telecom"]):
+    if _has_any(text, ["mobile", "phone", "technology", "telecom"]):
         return "Mobile & Technology"
-    if any(w in text for w in ["health", "optical", "optician", "pharmacy", "wellness"]):
+    if _has_any(text, ["health", "optical", "optician", "pharmacy", "wellness"]):
         return "Health & Optical"
     return "Community & Other Services"
 
 
 def event_subcategory(title, content=""):
     text = norm(title + " " + content)
-    if any(w in text for w in ["offer", "discount", "sale", "promotion", "deal"]):
+    if _has_any(text, ["offer", "discount", "sale", "promotion", "deal"]):
         return "Offers"
-    if any(w in text for w in ["event", "festival", "workshop", "celebration"]):
+    if _has_any(text, ["event", "festival", "workshop", "celebration"]):
         return "Events"
     return "What's On"
 
@@ -486,7 +613,7 @@ def get_page_url(row):
 # ------------------------------------------------------------
 # SEARCH
 # ------------------------------------------------------------
-def search_data(data, query):
+def search_data(data, query, return_scores=False):
     """Rank pages by title first, then URL, then (longer queries) content."""
     if data.empty or not query.strip():
         return data.iloc[0:0].copy()
@@ -503,30 +630,37 @@ def search_data(data, query):
 
     pattern = re.escape(q)
 
-    in_title = scored["_title"].str.contains(pattern, na=False)
+    def has(series, text):
+        """Short text (1-3 letters) must start a word: 'tea' no longer matches 'steak'."""
+        if len(text.replace(" ", "")) <= 3:
+            return series.str.contains(r"(?:^| )" + re.escape(text), na=False)
+        return series.str.contains(re.escape(text), na=False)
+
+    in_title = has(scored["_title"], q)
     scored.loc[in_title, "_score"] += 100
 
     # Titles that START with the query rank above mid-title matches.
     scored.loc[scored["_title"].str.startswith(q, na=False), "_score"] += 40
 
-    scored.loc[scored["_url"].str.contains(pattern, na=False), "_score"] += 15
+    scored.loc[has(scored["_url"], q), "_score"] += 15
 
     if len(q.replace(" ", "")) >= 3:
-        scored.loc[scored["_content"].str.contains(pattern, na=False), "_score"] += 2
+        scored.loc[has(scored["_content"], q), "_score"] += 2
 
     for term in q.split():
         if len(term) < 2:
             continue
         t = re.escape(term)
-        scored.loc[scored["_title"].str.contains(t, na=False), "_score"] += 8
-        scored.loc[scored["_url"].str.contains(t, na=False), "_score"] += 4
+        scored.loc[has(scored["_title"], term), "_score"] += 8
+        scored.loc[has(scored["_url"], term), "_score"] += 4
 
     results = scored[scored["_score"] > 0].copy()
     if results.empty:
         return data.iloc[0:0].copy()
 
     results = results.sort_values(by=["_score", "title"], ascending=[False, True])
-    return results.drop(columns=["_title", "_url", "_content", "_score"], errors="ignore")
+    drop = ["_title", "_url", "_content"] + ([] if return_scores else ["_score"])
+    return results.drop(columns=drop, errors="ignore")
 
 
 # ------------------------------------------------------------
@@ -550,13 +684,7 @@ except ImportError:
     _rf_fuzz = None
 
 
-@st.cache_resource(show_spinner="Loading AI model...")
-def load_embedder():
-    try:
-        from sentence_transformers import SentenceTransformer
-        return SentenceTransformer("all-MiniLM-L6-v2")
-    except Exception:
-        return None
+CACHE_DIR = ".ai_cache"
 
 
 def page_text(row):
@@ -564,16 +692,115 @@ def page_text(row):
     return f"{title_of(row)}. {main_category(row)}. {content}"
 
 
-@st.cache_resource(show_spinner="Building AI search index...")
-def build_ai_index(texts):
-    index = {"emb": None, "word": None, "char": None, "wm": None, "cm": None}
+# ---- Background model warm-up -------------------------------------------
+# Importing the AI library and loading the model is the slow part (it can
+# take minutes on a cold start). We start it in a background thread as soon
+# as the app opens, so it is usually ready before anyone clicks Smart search.
+# The state is shared by every browser tab/session on the server.
+@st.cache_resource
+def ai_state():
+    return {
+        "lock": threading.Lock(),
+        "started": False,
+        "ready": False,
+        "failed": False,
+        "encode": None,
+        "model_name": "",
+        "doc_emb": None,
+        "key": None,
+    }
 
-    embedder = load_embedder()
-    if embedder is not None:
-        index["emb"] = embedder.encode(
-            list(texts), normalize_embeddings=True, show_progress_bar=False
-        )
 
+def _build_encoder():
+    """Prefer fastembed (ONNX, light and fast to load); fall back to
+    sentence-transformers. Returns (encode_function, model_name)."""
+    try:
+        from fastembed import TextEmbedding
+
+        model = TextEmbedding("BAAI/bge-small-en-v1.5")
+
+        def encode(texts):
+            vecs = np.array(list(model.embed(list(texts))), dtype="float32")
+            norms = np.clip(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-9, None)
+            return vecs / norms
+
+        return encode, "bge-small-en-v1.5"
+    except Exception:
+        pass
+
+    try:
+        from sentence_transformers import SentenceTransformer
+
+        model = SentenceTransformer("all-MiniLM-L6-v2")
+
+        def encode(texts):
+            return np.asarray(
+                model.encode(
+                    list(texts), normalize_embeddings=True, show_progress_bar=False
+                ),
+                dtype="float32",
+            )
+
+        return encode, "all-MiniLM-L6-v2"
+    except Exception:
+        return None, ""
+
+
+def _warmup_worker(state, texts, key):
+    try:
+        encode, name = _build_encoder()
+        if encode is None:
+            state["failed"] = True
+            return
+
+        # Page embeddings are saved to disk so restarts don't recompute them.
+        cache_file = os.path.join(CACHE_DIR, f"emb_{name}_{key}.npy")
+        emb = None
+        if os.path.exists(cache_file):
+            try:
+                emb = np.load(cache_file)
+            except Exception:
+                emb = None
+
+        if emb is None or len(emb) != len(texts):
+            emb = encode(texts)
+            try:
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                np.save(cache_file, emb)
+            except Exception:
+                pass
+
+        state["encode"] = encode
+        state["model_name"] = name
+        state["doc_emb"] = emb
+        state["key"] = key
+        state["ready"] = True
+    except Exception:
+        state["failed"] = True
+
+
+def texts_key(texts):
+    return hashlib.md5("\n".join(texts).encode("utf-8")).hexdigest()[:12]
+
+
+def start_warmup(texts):
+    """Start loading the AI model in the background (only once)."""
+    state = ai_state()
+    with state["lock"]:
+        if state["started"]:
+            return
+        state["started"] = True
+    threading.Thread(
+        target=_warmup_worker,
+        args=(state, tuple(texts), texts_key(texts)),
+        daemon=True,
+    ).start()
+
+
+@st.cache_resource(show_spinner=False)
+def build_tfidf_index(texts):
+    """Fast classic-ML index (builds in milliseconds for a small site)."""
+    index = {"word": None, "char": None, "wm": None, "cm": None}
     if HAS_SKLEARN:
         index["word"] = TfidfVectorizer(
             stop_words="english", ngram_range=(1, 2), sublinear_tf=True
@@ -583,7 +810,6 @@ def build_ai_index(texts):
             analyzer="char_wb", ngram_range=(2, 4), sublinear_tf=True
         )
         index["cm"] = index["char"].fit_transform(texts)
-
     return index
 
 
@@ -600,23 +826,53 @@ def _unit(values):
 
 
 def ai_search(frame, query, limit=24):
-    """Return (results_dataframe, description_of_methods_used)."""
+    """Return (results_dataframe, note, pending).
+
+    pending=True means the semantic model is still loading: results are
+    already shown using TF-IDF + fuzzy matching and will upgrade
+    automatically once the model is ready.
+    """
     if frame.empty or not query.strip():
-        return frame.iloc[0:0].copy(), ""
+        return frame.iloc[0:0].copy(), "", False
 
     frame = frame.reset_index(drop=True)
     texts = tuple(page_text(row) for _, row in frame.iterrows())
-    index = build_ai_index(texts)
+    state = ai_state()
+    start_warmup(texts)  # no-op if already started
+
+    # Very short queries (1-2 letters) are a "starts with" filter, not a
+    # meaning search: "c" -> only names starting with C, "co" -> "co...".
+    q_short = norm(query)
+    if 0 < len(q_short.replace(" ", "")) <= 2:
+        names = frame["title"].map(norm)
+        starts = names.str.startswith(q_short)
+        word_starts = names.map(
+            lambda name: any(w.startswith(q_short) for w in name.split())
+        )
+        matched = frame[word_starts].copy()
+        matched["_first"] = (~starts[word_starts]).astype(int)  # name-start first
+        matched = matched.sort_values(["_first", "title"]).drop(columns=["_first"])
+        return (
+            matched.head(limit),
+            f'Showing pages whose name starts with "{query.strip()}".',
+            False,
+        )
 
     parts, weights, used = [], [], []
+    pending = False
 
-    if index["emb"] is not None:
-        qv = load_embedder().encode([query], normalize_embeddings=True)[0]
-        sims = (index["emb"] @ qv).clip(min=0)
+    # 1) Semantic embeddings (only if the model is ready)
+    if state["ready"] and state["doc_emb"] is not None and state["key"] == texts_key(texts):
+        qv = state["encode"]([query])[0]
+        sims = (state["doc_emb"] @ qv).clip(min=0)
         parts.append(_unit(list(sims)))
         weights.append(0.5)
         used.append("semantic embeddings")
+    elif not state["failed"] and not state["ready"]:
+        pending = True
 
+    # 2) TF-IDF (instant)
+    index = build_tfidf_index(texts)
     if index["wm"] is not None:
         word_sim = cosine_similarity(index["word"].transform([query]), index["wm"])[0]
         char_sim = cosine_similarity(index["char"].transform([query]), index["cm"])[0]
@@ -624,6 +880,7 @@ def ai_search(frame, query, limit=24):
         weights.append(0.3)
         used.append("TF-IDF")
 
+    # 3) Fuzzy title match (instant)
     parts.append(_unit([_fuzzy_score(query, title_of(r)) for _, r in frame.iterrows()]))
     weights.append(0.2)
     used.append("fuzzy matching")
@@ -636,7 +893,526 @@ def ai_search(frame, query, limit=24):
 
     ranked = frame.assign(_ai=final).sort_values("_ai", ascending=False)
     ranked = ranked[ranked["_ai"] > 0.15].head(limit)
-    return ranked.drop(columns=["_ai"]), "Ranked using " + " + ".join(used) + "."
+
+    note = "Ranked using " + " + ".join(used) + "."
+    return ranked.drop(columns=["_ai"]), note, pending
+
+
+@st.fragment(run_every=2)
+def wait_for_ai_model():
+    """While the model loads, check every 2 s and refresh when it is ready."""
+    state = ai_state()
+    if state["ready"] or state["failed"]:
+        st.rerun()
+    st.info("AI model is warming up. Showing quick results; they upgrade automatically.")
+
+
+# ------------------------------------------------------------
+# SEARCH SUGGESTIONS PIPELINE
+# Runs when the primary search has no (or only weak) results.
+#   Tier 1  fuzzy / phonetic name match       -> SPELLING_CORRECTION
+#   Tier 2  synonym + category / cuisine      -> SIMILAR_CATEGORY
+#   Tier 3  relaxed partial match on terms    -> PARTIAL_MATCH
+#   Tier 4  popular (by logged clicks)        -> POPULAR / FEATURED
+# Stops as soon as enough suggestions (default 5) are found.
+# ------------------------------------------------------------
+SYNONYM_GROUPS = [
+    {"trainers", "sneakers", "shoes", "footwear", "boots"},
+    {"coffee", "cafe", "espresso", "latte", "tea"},
+    {"sushi", "japanese", "asian", "ramen", "noodles"},
+    {"pizza", "italian", "pasta"},
+    {"burger", "burgers", "grill", "fastfood"},
+    {"restaurant", "food", "dining", "eat", "lunch", "dinner"},
+    {"glasses", "optician", "opticians", "eyewear", "optical"},
+    {"phone", "mobile", "electronics", "telecom"},
+    {"bank", "banking", "atm", "financial"},
+    {"clothes", "clothing", "fashion", "apparel"},
+    {"supermarket", "grocery", "groceries"},
+    {"chemist", "pharmacy"},
+    {"gym", "fitness", "sport", "sports"},
+    {"perfume", "fragrance", "perfumery"},
+    {"furniture", "home", "decor", "kitchen"},
+]
+SYNONYM_MAP = {}
+for _group in SYNONYM_GROUPS:
+    for _word in _group:
+        SYNONYM_MAP.setdefault(_word, set()).update(_group - {_word})
+
+# Well-known brands that may NOT be on our site, mapped to the kind of place
+# they are. Searching "starbucks" then falls back to our coffee shops, and
+# "nike" / "adidas" to our sports and footwear shops (never a blank page).
+# Format: brand -> (friendly label, category words used to find similar shops)
+BRAND_CATEGORIES = {}
+
+
+def _register_brands(label, terms, *brands):
+    for brand in brands:
+        BRAND_CATEGORIES[norm(brand)] = (label, list(terms))
+
+
+_register_brands("coffee shops", ["coffee", "cafe"],
+                 "starbucks", "costa", "caffe nero", "nero", "pret", "pret a manger",
+                 "tim hortons", "dunkin", "dunkin donuts", "gail's", "greggs")
+_register_brands("sports shops", ["sport", "sports", "trainers", "sportswear"],
+                 "nike", "adidas", "puma", "reebok", "under armour", "new balance",
+                 "asics", "fila", "umbro", "decathlon", "sports direct", "jd")
+_register_brands("footwear shops", ["footwear", "shoes", "trainers"],
+                 "converse", "vans", "skechers", "dr martens", "timberland",
+                 "schuh", "office", "clarks", "birkenstock")
+_register_brands("burger restaurants", ["burger", "restaurant"],
+                 "mcdonalds", "mcdonald's", "burger king", "five guys", "shake shack")
+_register_brands("pizza restaurants", ["pizza", "italian", "restaurant"],
+                 "pizza hut", "dominos", "domino's", "papa johns", "pizza express")
+_register_brands("restaurants", ["restaurant", "food"],
+                 "kfc", "subway", "nandos", "nando's", "wagamama", "pizzaexpress",
+                 "wetherspoons", "five guys")
+_register_brands("sushi restaurants", ["sushi", "japanese"],
+                 "yo sushi", "itsu", "wasabi", "sushi")
+_register_brands("fashion shops", ["fashion", "clothes"],
+                 "zara", "gap", "uniqlo", "next", "topshop", "river island", "asos",
+                 "mango", "marks and spencer", "m&s", "h&m", "primark")
+_register_brands("phone and electronics shops", ["phone", "mobile", "electronics"],
+                 "apple", "samsung", "vodafone", "o2", "ee", "three", "currys",
+                 "carphone warehouse")
+_register_brands("pharmacies and opticians", ["pharmacy", "optician", "glasses"],
+                 "boots", "superdrug", "vision express", "specsavers")
+_register_brands("supermarkets", ["grocery", "supermarket"],
+                 "tesco", "asda", "aldi", "waitrose", "morrisons", "lidl",
+                 "sainsburys", "sainsbury's", "co op")
+_register_brands("banks", ["bank", "banking"],
+                 "barclays", "hsbc", "lloyds", "santander", "natwest", "monzo",
+                 "halifax", "metro bank")
+
+
+# Generic words -> the kind of place they mean in OUR database. Searching
+# "pizza" or "burger" shows the food section, "menswear" / "womenswear" /
+# "childrens clothes" show the clothing shops, "tea" shows coffee shops/cafes.
+_register_brands('clothing shops', ['fashion', 'womenswear', 'menswear', 'childrenswear', 'clothes'],
+    'menswear', 'mens wear', 'mens clothes', 'mens clothing', 'mensware', 'men clothes', 'gents', 'womenswear', 'womens wear', 'womens clothes', 'womens clothing', 'womensware', 'women clothes', 'ladies', 'ladieswear', 'dress', 'dresses', 'skirt', 'skirts', 'childrenswear', 'childrens wear', 'childrens clothes', 'childrens clothing', 'childrens cloths', 'childernswear', 'childerns clothes', 'childerns cloths', 'childernscloths', 'childrenscloths', 'childern clothes', 'kids clothes', 'kids clothing', 'kidswear', 'kids wear', 'kids', 'children', 'baby clothes', 'boys', 'girls', 'clothes', 'clothing', 'clothings', 'cloths', 'cloth', 'fashion', 'apparel', 'outfit', 'outfits', 'jeans', 'shirt', 'shirts', 'tshirt', 'jacket', 'jackets', 'trousers', 'coat', 'coats')
+_register_brands('restaurants and food', ['food', 'restaurant'],
+    'pizza', 'pizzas', 'burger', 'burgers', 'buger', 'burgr', 'food', 'restaurant', 'restaurants', 'eat', 'eating', 'lunch', 'dinner', 'breakfast', 'brunch', 'dessert', 'desserts', 'cake', 'cakes', 'ice cream', 'sandwich', 'sandwiches', 'chicken', 'steak', 'pasta', 'noodles', 'curry', 'kebab', 'fish and chips', 'salad', 'snack', 'snacks', 'takeaway', 'cocktail', 'cocktails', 'bar')
+_register_brands('coffee shops and cafes', ['coffee', 'cafe', 'tea'],
+    'tea', 'teas', 'chai', 'matcha', 'latte', 'cappuccino', 'espresso', 'hot drink', 'hot drinks', 'bubble tea', 'cafe', 'cafes', 'coffee', 'coffees', 'caffeine', 'bakery', 'pastry', 'pastries')
+_register_brands('footwear shops', ['footwear', 'shoes', 'trainers'],
+    'shoes', 'shoe', 'trainers', 'sneakers', 'footwear', 'boots', 'sandals', 'heels', 'slippers')
+_register_brands('sports shops', ['sport', 'sports', 'trainers', 'sportswear'],
+    'sport', 'sports', 'sportswear', 'gym', 'fitness', 'football', 'running', 'yoga', 'workout')
+_register_brands('phone and electronics shops', ['electronic', 'phone', 'mobile'],
+    'phone', 'phones', 'mobile', 'mobiles', 'electronics', 'electronic', 'laptop', 'headphones', 'tv', 'charger', 'sim', 'broadband')
+_register_brands('banks', ['bank', 'banking'],
+    'bank', 'banks', 'atm', 'money', 'loan', 'mortgage', 'savings', 'account')
+_register_brands('supermarkets', ['grocery', 'supermarket'],
+    'grocery', 'groceries', 'supermarket', 'supermarkets', 'vegetables', 'fruit', 'milk', 'bread')
+_register_brands('opticians and pharmacies', ['pharmacy', 'optometry', 'optician', 'glasses'],
+    'glasses', 'eye test', 'optician', 'opticians', 'contact lenses', 'pharmacy', 'chemist', 'medicine')
+_register_brands('perfume shops', ['perfumery', 'perfume', 'fragrance'],
+    'perfume', 'perfumes', 'fragrance', 'fragrances', 'aftershave', 'cologne')
+_register_brands('home and furniture shops', ['home', 'decor', 'furniture'],
+    'furniture', 'sofa', 'bed', 'beds', 'kitchen', 'home', 'homeware', 'decor', 'decoration', 'lamp')
+_register_brands('accessories and watches', ['accessories', 'watches'],
+    'watch', 'watches', 'jewellery', 'jewelry', 'accessories', 'bag', 'bags', 'handbag', 'sunglasses')
+
+
+def brand_match(query):
+    """Exact match: (label, category_terms) if the query names a known brand/word."""
+    padded = f" {norm(query)} "
+    best = None
+    for brand in BRAND_CATEGORIES:
+        if brand and f" {brand} " in padded and (best is None or len(brand) > len(best)):
+            best = brand
+    return BRAND_CATEGORIES[best] if best else None
+
+
+def intent_match(query):
+    """Like brand_match, but also tolerates typos ("mensware", "burgr")."""
+    exact = brand_match(query)
+    if exact:
+        return exact
+    keys = [k for k in BRAND_CATEGORIES if " " not in k and len(k) >= 4]
+    for token in norm(query).split():
+        if len(token) < 4:
+            continue
+        close = get_close_matches(token, keys, n=1, cutoff=0.8)
+        if close:
+            return BRAND_CATEGORIES[close[0]]
+    return None
+
+
+REASON_LABELS = {
+    "SPELLING_CORRECTION": "Similar spelling",
+    "SIMILAR_CATEGORY": "Similar category",
+    "PARTIAL_MATCH": "Related match",
+    "POPULAR": "Popular",
+    "FEATURED": "Featured",
+    "NEARBY": "Nearby",
+}
+
+
+def soundex(word):
+    """Classic phonetic code: 'costa' and 'kosta' get the same code."""
+    word = re.sub(r"[^a-z]", "", str(word).lower())
+    if not word:
+        return ""
+    codes = {}
+    for letters, digit in (("bfpv", "1"), ("cgjkqsxz", "2"), ("dt", "3"),
+                           ("l", "4"), ("mn", "5"), ("r", "6")):
+        for letter in letters:
+            codes[letter] = digit
+    first, last, out = word[0].upper(), codes.get(word[0], ""), ""
+    for ch in word[1:]:
+        digit = codes.get(ch, "")
+        if digit and digit != last:
+            out += digit
+        if ch not in "hw":
+            last = digit
+    return (first + out + "000")[:4]
+
+
+def _similarity(a, b):
+    return SequenceMatcher(None, a, b).ratio()
+
+
+def _truthy(value):
+    """Interpret common CSV boolean values safely."""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "y", "active", "available"}
+
+
+def is_active(row):
+    """Reject inactive pages and any explicitly inactive/unserviceable listing."""
+    title = str(row.get("title", "")).strip()
+    status = str(row.get("content_status", "")).strip().lower()
+    if not title or status in SUGGESTIONS_CONFIG["inactive_statuses"]:
+        return False
+
+    active_columns = ("is_active", "active")
+    serviceable_columns = ("serviceable", "is_serviceable", "is_available")
+
+    for column in active_columns:
+        if column in row.index and str(row.get(column, "")).strip():
+            if not _truthy(row.get(column)):
+                return False
+
+    for column in serviceable_columns:
+        if column in row.index and str(row.get(column, "")).strip():
+            if not _truthy(row.get(column)):
+                return False
+
+    return True
+
+
+def _user_coordinates():
+    """Return configured visitor coordinates, or None when not configured."""
+    try:
+        lat = float(SUGGESTIONS_CONFIG["user_lat"])
+        lon = float(SUGGESTIONS_CONFIG["user_lon"])
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            return lat, lon
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _row_coordinates(row):
+    """Read common latitude/longitude column names from the source CSV."""
+    lat_value = next(
+        (row.get(c) for c in ("latitude", "lat", "location_lat") if c in row.index),
+        None,
+    )
+    lon_value = next(
+        (row.get(c) for c in ("longitude", "lon", "lng", "location_lon") if c in row.index),
+        None,
+    )
+    try:
+        lat, lon = float(lat_value), float(lon_value)
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            return lat, lon
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _distance_km(a, b):
+    """Haversine distance between two latitude/longitude pairs."""
+    lat1, lon1 = map(math.radians, a)
+    lat2, lon2 = map(math.radians, b)
+    dlat, dlon = lat2 - lat1, lon2 - lon1
+    value = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    )
+    return 6371.0 * 2 * math.asin(math.sqrt(value))
+
+
+def page_labels(row):
+    """Category words for a page (e.g. 'shops footwear menswear')."""
+    category = main_category(row)
+    title = title_of(row)
+    labels = [category.lower()]
+    if category == "Shops":
+        labels += [c.lower() for c in shop_categories(title)]
+    elif category == "Food & Drink":
+        labels.append(food_subcategory(title, str(row.get("content", ""))).lower())
+    return norm(" ".join(labels))
+
+
+def _candidate_rows(directory):
+    rows = []
+    for _, row in directory.iterrows():
+        if main_category(row) in SUGGESTIONS_CONFIG["categories"] and is_active(row):
+            rows.append(row)
+    return rows
+
+
+def _query_terms(query, min_len=3):
+    return [w for w in norm(query).split() if len(w) >= min_len]
+
+
+def _spelling_sim(a, b):
+    """Similarity, but short words must match almost exactly."""
+    score = _similarity(a, b)
+    needed = 0.85 if min(len(a), len(b)) <= 4 else SUGGESTIONS_CONFIG["fuzzy_min"]
+    return score if score >= needed else 0.0
+
+
+def _tier_spelling(rows, query):
+    qfull = norm(query)
+    qwords = _query_terms(query)
+    scored = []
+    for i, row in enumerate(rows):
+        title = norm(title_of(row))
+        if title == qfull:
+            continue
+        twords = title.split()
+        best = _spelling_sim(qfull, title)
+        for qw in qwords:
+            for tw in twords:
+                best = max(best, _spelling_sim(qw, tw))
+        phonetic = any(
+            len(tw) >= 3 and soundex(qw) == soundex(tw)
+            for qw in qwords for tw in twords
+        )
+        if best >= SUGGESTIONS_CONFIG["fuzzy_min"] or phonetic:
+            scored.append((max(best, 0.75 if phonetic else 0.0), i))
+    scored.sort(key=lambda x: (-x[0], title_of(rows[x[1]])))
+    return scored
+
+
+def _expand(terms):
+    expanded = set(terms)
+    for term in terms:
+        for key in (term, term.rstrip("s")):
+            expanded |= SYNONYM_MAP.get(key, set())
+    return expanded
+
+
+def _word_start(text, term):
+    """True if some word in `text` starts with `term` ('tea' matches 'tea', not 'steak')."""
+    return any(word.startswith(term) for word in text.split())
+
+
+def _tier_category(rows, query):
+    terms = _query_terms(query)
+    brand = intent_match(query)
+    if brand:
+        terms = terms + list(brand[1])
+    expanded = _expand(terms)
+    if not expanded:
+        return []
+    scored = []
+    for i, row in enumerate(rows):
+        title = norm(title_of(row))
+        labels = page_labels(row)
+        content = norm(str(row.get("content", ""))[:300])
+        score = 0
+        for term in expanded:
+            if _word_start(title, term):
+                score += 3
+            if _word_start(labels, term):
+                score += 2
+            if _word_start(content, term):
+                score += 1
+        if score:
+            scored.append((score, i))
+    scored.sort(key=lambda x: (-x[0], title_of(rows[x[1]])))
+    return scored
+
+
+def _tier_partial(rows, query):
+    terms = _query_terms(query, min_len=2)
+    scored = []
+    for i, row in enumerate(rows):
+        title = norm(title_of(row))
+        twords = title.split()
+        content = norm(str(row.get("content", ""))[:300])
+        score = 0
+        for term in terms:
+            stem = term[: max(3, len(term) - 1)]
+            if any(w.startswith(stem) for w in twords):
+                score += 2
+            elif _word_start(content, stem):
+                score += 1
+        if score:
+            scored.append((score, i))
+    scored.sort(key=lambda x: (-x[0], title_of(rows[x[1]])))
+    return scored
+
+
+def _tier_nearby(rows):
+    """Rank nearby shops/restaurants when both visitor and listing coordinates exist."""
+    origin = _user_coordinates()
+    if origin is None:
+        return []
+    radius = max(0.1, SUGGESTIONS_CONFIG["nearby_radius_km"])
+    scored = []
+    for i, row in enumerate(rows):
+        coords = _row_coordinates(row)
+        if coords is None:
+            continue
+        distance = _distance_km(origin, coords)
+        if distance <= radius:
+            scored.append((distance, i))
+    scored.sort(key=lambda item: (item[0], title_of(rows[item[1]])))
+    return scored
+
+
+def _make_item(row, reason, tier):
+    return {
+        "title": title_of(row),
+        "url": get_page_url(row),
+        "category": main_category(row),
+        "description": description_of(row),
+        "reason": reason,
+        "tier": tier,
+    }
+
+
+def build_suggestions(directory, query, exclude_urls=(), allow_fallback=True):
+    """Return (items, corrected_query, tiers_used)."""
+    limit = SUGGESTIONS_CONFIG["limit"]
+    rows = _candidate_rows(directory)
+    seen = set(exclude_urls)
+    items, tiers_used, corrected = [], [], None
+
+    def add(candidates, reason, tier):
+        added = False
+        for _, idx in candidates:
+            if len(items) >= limit:
+                break
+            item = _make_item(rows[idx], reason, tier)
+            if item["url"] in seen:
+                continue
+            seen.add(item["url"])
+            items.append(item)
+            added = True
+        if added:
+            tiers_used.append(tier)
+
+    # Tier 1: typos and spelling variants (skipped for a known brand name,
+    # e.g. "nike" is not a misspelling of "ikea")
+    spelling = [] if brand_match(query) else _tier_spelling(rows, query)
+    if spelling and spelling[0][0] >= SUGGESTIONS_CONFIG["corrected_min"]:
+        corrected = title_of(rows[spelling[0][1]])
+    add(spelling, "SPELLING_CORRECTION", 1)
+
+    # Tier 2: synonyms, category, cuisine
+    if len(items) < limit:
+        add(_tier_category(rows, query), "SIMILAR_CATEGORY", 2)
+
+    # Tier 3: relaxed partial match
+    if len(items) < limit:
+        add(_tier_partial(rows, query), "PARTIAL_MATCH", 3)
+
+    # Tier 4: nearby listings (only when coordinates are available).
+    if len(items) < limit:
+        add(_tier_nearby(rows), "NEARBY", 4)
+
+    # Tier 5: popular by real suggestion click-through counts.
+    if allow_fallback and len(items) < limit and (
+        not items or SUGGESTIONS_CONFIG["pad_with_popular"]
+    ):
+        counts = click_counts()
+        ranked = sorted(
+            range(len(rows)),
+            key=lambda i: (-counts.get(get_page_url(rows[i]), 0), title_of(rows[i])),
+        )
+        popular = [(0, i) for i in ranked if counts.get(get_page_url(rows[i]), 0) > 0]
+        if popular:
+            add(popular, "POPULAR", 5)
+
+        # Final fallback: eligible directory pages, clearly labelled Featured.
+        if len(items) < limit:
+            add([(0, i) for i in ranked], "FEATURED", 6)
+
+    return items, corrected, tiers_used
+
+
+def search_with_suggestions(directory, query):
+    """One response: primary results + a `suggestions` object
+    {triggered, correctedQuery, items}."""
+    results = search_data(directory, query, return_scores=True)
+    top_score = float(results["_score"].max()) if not results.empty else 0.0
+    cfg = SUGGESTIONS_CONFIG
+
+    triggered = cfg["enabled"] and (
+        len(results) < cfg["min_results"] or top_score < cfg["min_top_score"]
+    )
+
+    brand = intent_match(query)
+    category_hint = brand[0] if brand else None
+    suggestions = {
+        "triggered": False,
+        "correctedQuery": None,
+        "categoryHint": category_hint,
+        "items": [],
+    }
+    tiers_used = []
+    if triggered:
+        # Weak primary results are hidden when we know what was meant, so they
+        # may still be suggested; strong ones are never repeated.
+        weak_with_hint = bool(category_hint) and top_score < cfg["min_top_score"]
+        items, corrected, tiers_used = build_suggestions(
+            directory,
+            query,
+            exclude_urls=set() if weak_with_hint else set(results["url"]),
+            allow_fallback=True,  # pad remaining slots after relevant tiers
+        )
+        suggestions = {
+            "triggered": True,
+            "correctedQuery": corrected,
+            "categoryHint": category_hint,
+            "items": items,
+        }
+
+    return {
+        "query": query,
+        "results": results.drop(columns=["_score"], errors="ignore"),
+        "resultCount": len(results),
+        "topScore": top_score,
+        "tiersUsed": tiers_used,
+        "suggestions": suggestions,
+    }
+
+
+def suggestions_payload(response):
+    """Convert the search result into a JSON-serializable API response."""
+    results = response.get("results")
+    if isinstance(results, pd.DataFrame):
+        results = results.to_dict(orient="records")
+    return {
+        "query": response.get("query", ""),
+        "resultCount": int(response.get("resultCount", 0)),
+        "topScore": float(response.get("topScore", 0.0)),
+        "tiersUsed": list(response.get("tiersUsed", [])),
+        "suggestions": {
+            "triggered": bool(response.get("suggestions", {}).get("triggered", False)),
+            "correctedQuery": response.get("suggestions", {}).get("correctedQuery"),
+            "categoryHint": response.get("suggestions", {}).get("categoryHint"),
+            "items": list(response.get("suggestions", {}).get("items", [])),
+        },
+        "results": results or [],
+    }
 
 
 # ------------------------------------------------------------
@@ -668,6 +1444,12 @@ directory = (
     data[data.apply(is_directory_page, axis=1)].copy()
     if not data.empty
     else data.copy()
+)
+
+
+# Start loading the AI model in the background right away
+start_warmup(
+    tuple(page_text(r) for _, r in directory.reset_index(drop=True).iterrows())
 )
 
 
@@ -788,16 +1570,20 @@ body.open #close { display: block; }
 
 <script>
 const DATA = __DATA__;
+const BRANDS = __BRANDS__;
+const SYN = __SYN__;
 const frame = window.frameElement;
 const q = document.getElementById('q');
 const list = document.getElementById('list');
 let shown = [];
 let active = -1;
 
-const norm = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const norm = s => String(s).toLowerCase().replace(/['\u2019]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+// short queries (1-3 letters) match the START of words, not the middle (tea != steak)
+const hasText = (hay, t) => t.length <= 3 ? hay.split(' ').some(w => w.startsWith(t)) : hay.includes(t);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-DATA.forEach(r => { r._t = norm(r.t); r._u = norm(r.u); r._x = norm(r.x); });
+DATA.forEach(r => { r._t = norm(r.t); r._u = norm(r.u); r._x = norm(r.x); r._l = norm(r.l || ''); });
 
 function closedH() { return 76; }
 
@@ -855,6 +1641,12 @@ function fuzzy(r, terms) {
     return n;
 }
 
+function queryUrl() {
+    let base = location.href;
+    try { base = window.parent.location.href; } catch (e) {}
+    return base.split('?')[0] + '?q=' + encodeURIComponent(q.value.trim());
+}
+
 function smartUrl() {
     let base = location.href;
     try { base = window.parent.location.href; } catch (e) {}
@@ -863,18 +1655,95 @@ function smartUrl() {
 
 function score(r, s, terms) {
     let n = 0;
-    if (r._t.includes(s)) n += 100;
+    if (hasText(r._t, s)) n += 100;
     if (r._t.startsWith(s)) n += 40;
     if (r._t.split(' ').some(w => w.startsWith(s))) n += 30;
-    if (r._u.includes(s)) n += 15;
+    if (hasText(r._u, s)) n += 15;
     if (s.replace(/ /g, '').length >= 3 && r._x.includes(s)) n += 2;
     for (const t of terms) {
         if (t.length < 2) continue;
-        if (r._t.includes(t)) n += 8;
-        if (r._u.includes(t)) n += 4;
+        if (hasText(r._t, t)) n += 8;
+        if (hasText(r._u, t)) n += 4;
     }
     if (n === 0) n += fuzzy(r, terms);
     return n;
+}
+
+const wordStart = (hay, t) => hay.split(' ').some(w => w.startsWith(t));
+
+function brandOf(s) {
+    const padded = ' ' + s + ' ';
+    let best = null;
+    for (const b in BRANDS) {
+        if (b && padded.includes(' ' + b + ' ') && (best === null || b.length > best.length)) best = b;
+    }
+    return best === null ? null : BRANDS[best];
+}
+
+// like brandOf, but tolerates typos ("mensware", "burgr")
+function intentOf(s) {
+    const exact = brandOf(s);
+    if (exact) return exact;
+    const keys = Object.keys(BRANDS).filter(k => k.indexOf(' ') === -1 && k.length >= 4);
+    for (const token of s.split(' ')) {
+        if (token.length < 4) continue;
+        let best = null, bestSim = 0;
+        for (const k of keys) {
+            if (Math.abs(k.length - token.length) > 2) continue;
+            const sim = 1 - lev(token, k) / Math.max(token.length, k.length);
+            if (sim > bestSim) { bestSim = sim; best = k; }
+        }
+        if (best && bestSim >= 0.8) return BRANDS[best];
+    }
+    return null;
+}
+
+function expandTerms(terms) {
+    const out = new Set(terms);
+    for (const t of terms) {
+        for (const k of [t, t.replace(/s$/, '')]) (SYN[k] || []).forEach(x => out.add(x));
+    }
+    return out;
+}
+
+// Related shops/restaurants for a query that matched nothing
+function related(s, terms) {
+    const brand = intentOf(s);
+    let base = terms.filter(t => t.length >= 3);
+    if (brand) base = base.concat(brand[1]);
+    const expanded = expandTerms(base);
+    const scored = [];
+    for (const r of DATA) {
+        if (!r.a || !(r.k === 'Shops' || r.k === 'Food & Drink')) continue;
+        let n = 0;
+        expanded.forEach(t => {
+            if (wordStart(r._t, t)) n += 3;
+            if (wordStart(r._l, t)) n += 2;
+            if (wordStart(r._x, t)) n += 1;
+        });
+        if (n) scored.push({ r, n });
+    }
+    scored.sort((a, b) => b.n - a.n || a.r.t.localeCompare(b.r.t));
+    return { label: brand ? brand[0] : null, items: scored.slice(0, 5).map(o => o.r) };
+}
+
+function noMatchHtml(s, terms) {
+    const text = esc(q.value.trim());
+    const rel = related(s, terms);
+    const seeAll = '<a class="item" href="' + esc(queryUrl()) + '" target="_blank" rel="noopener noreferrer">' +
+        '<b>See all suggestions</b><span>for \u201c' + text + '\u201d</span></a>';
+    if (!rel.items.length) {
+        const places = DATA.filter(r => r.a && (r.k === 'Shops' || r.k === 'Food & Drink'))
+            .sort((a, b) => a.t.localeCompare(b.t)).slice(0, 5);
+        return '<div class="empty">Here are some places you might like:</div>' + places.map(r =>
+            '<a class="item" href="' + esc(r.u) + '" target="_blank" rel="noopener noreferrer"><b>' +
+            esc(r.t) + '</b><span>' + esc(r.k) + '</span></a>').join('') + seeAll;
+    }
+    const head = '<div class="empty">No results for \u201c' + text + '\u201d. Here are some ' +
+        (rel.label ? esc(rel.label) : 'similar places') + ' you might like:</div>';
+    return head + rel.items.map(r =>
+        '<a class="item" href="' + esc(r.u) + '" target="_blank" rel="noopener noreferrer"><b>' +
+        esc(r.t) + '</b><span>' + esc(r.k) + '</span></a>').join('') + seeAll;
 }
 
 function render() {
@@ -884,19 +1753,20 @@ function render() {
     if (!s) { shown = []; list.innerHTML = ''; return; }
 
     const terms = s.split(' ');
-    shown = DATA
+    const scored = DATA
         .map(r => ({ r, n: score(r, s, terms) }))
         .filter(o => o.n > 0)
-        .sort((a, b) => b.n - a.n || a.r.t.localeCompare(b.r.t))
-        .slice(0, 8)
-        .map(o => o.r);
+        .sort((a, b) => b.n - a.n || a.r.t.localeCompare(b.r.t));
+    const top = scored.length ? scored[0].n : 0;
+    shown = scored.slice(0, 8).map(o => o.r);
+    if (intentOf(s) && top < 20) shown = [];   // weak matches: show the related section instead
 
     list.innerHTML = shown.length
         ? shown.map((r, i) =>
             '<a class="item" data-i="' + i + '" href="' + esc(r.u) +
             '" target="_blank" rel="noopener noreferrer"><b>' + esc(r.t) +
             '</b><span>' + esc(r.k) + '</span></a>').join('')
-        : '<div class="empty">No exact matches. Try Smart search below.</div>';
+        : noMatchHtml(s, terms);
 
     list.innerHTML += '<a class="item smart" href="' + esc(smartUrl()) +
         '" target="_blank" rel="noopener noreferrer"><b>\u2728 Smart search</b>' +
@@ -913,14 +1783,14 @@ q.addEventListener('keydown', e => {
     if (e.key === 'ArrowDown' && shown.length) { e.preventDefault(); active = (active + 1) % shown.length; highlight(); }
     else if (e.key === 'ArrowUp' && shown.length) { e.preventDefault(); active = (active <= 0 ? shown.length : active) - 1; highlight(); }
     else if (e.key === 'Enter' && shown.length) { window.open(shown[Math.max(active, 0)].u, '_blank', 'noopener'); }
-    else if (e.key === 'Enter' && q.value.trim()) { window.open(smartUrl(), '_blank', 'noopener'); }
+    else if (e.key === 'Enter' && q.value.trim()) { window.open(queryUrl(), '_blank', 'noopener'); }
     else if (e.key === 'Escape') { q.blur(); setOpen(false); }
 });
 
 document.getElementById('clear').addEventListener('click', () => { q.value = ''; render(); q.focus(); });
 document.getElementById('go').addEventListener('click', () => {
     if (shown.length) window.open(shown[0].u, '_blank', 'noopener');
-    else if (q.value.trim()) window.open(smartUrl(), '_blank', 'noopener');
+    else if (q.value.trim()) window.open(queryUrl(), '_blank', 'noopener');
     else q.focus();
 });
 document.getElementById('close').addEventListener('click', () => { q.blur(); setOpen(false); });
@@ -946,6 +1816,8 @@ def build_search_records(frame):
                 "k": main_category(row),
                 "u": get_page_url(row),
                 "x": re.sub(r"\s+", " ", str(row.get("content", "")))[:300],
+                "l": page_labels(row),
+                "a": bool(is_active(row)),
             }
         )
     return records
@@ -957,6 +1829,8 @@ payload = payload.replace("</", "<\\/")
 components.html(
     SEARCH_WIDGET
     .replace("__DATA__", payload)
+    .replace("__BRANDS__", json.dumps(BRAND_CATEGORIES, ensure_ascii=False).replace("</", "<\\/"))
+    .replace("__SYN__", json.dumps({k: sorted(v) for k, v in SYNONYM_MAP.items()}).replace("</", "<\\/"))
     .replace("__SITE_URL__", SITE_URL)
     .replace("__LOGO__", LIVAT_LOGO_URL),
     height=1,
@@ -967,7 +1841,6 @@ components.html(
 # CATEGORIES BAR (one button in the corner; everything inside it)
 # ------------------------------------------------------------
 CATEGORY_COLOURS = {
-    "CATEGORYS":"#ff000d",
     "Shops": "#bf249b",
     "Food & Drink": "#17efeb",
     "Services": "#1a45d3",
@@ -1056,13 +1929,151 @@ with st.container(key="catpop"):
 
 
 # ------------------------------------------------------------
+# SEARCH RESULTS PAGE WITH SUGGESTIONS  (?q=...)
+# ------------------------------------------------------------
+def render_primary_cards(frame):
+    cols = st.columns(4, gap="medium")
+    for i, (_, row) in enumerate(frame.head(32).iterrows()):
+        title = title_of(row)
+        category = main_category(row)
+        with cols[i % 4]:
+            st.markdown(
+                f"""
+                <div class="result-card">
+                    <img src="{image_for(title, category)}" alt="{html.escape(title, quote=True)}">
+                    <div class="result-body">
+                        <div class="result-name">{html.escape(title)}</div>
+                        <div class="result-category">{html.escape(category)}</div>
+                        <div class="result-description">{html.escape(description_of(row))}</div>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            st.link_button("View details", get_page_url(row), width="stretch")
+
+
+def render_suggestion_cards(items, query):
+    cols = st.columns(4, gap="medium")
+    for i, item in enumerate(items):
+        label = REASON_LABELS.get(item["reason"], item["reason"].title())
+        go = (
+            "?go=" + quote(item["url"], safe="")
+            + "&sq=" + quote(query, safe="")
+            + "&r=" + item["reason"]
+            + "&t=" + str(item["tier"])
+        )
+        with cols[i % 4]:
+            st.markdown(
+                f"""
+                <div class="result-card">
+                    <img src="{image_for(item['title'], item['category'])}" alt="{html.escape(item['title'], quote=True)}">
+                    <div class="result-body">
+                        <div class="result-name">{html.escape(item['title'])}</div>
+                        <div class="result-category">{html.escape(item['category'])}
+                            &middot; <b>{html.escape(label)}</b></div>
+                        <div class="result-description">{html.escape(item['description'])}</div>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            st.link_button("View details", go, width="stretch")
+
+
+q_param = str(st.query_params.get("q", "")).strip()
+
+if q_param:
+    response = search_with_suggestions(directory, q_param)
+    found = response["results"]
+    sug = response["suggestions"]
+
+    # Log once per query per visit (Streamlit reruns on every interaction).
+    if st.session_state.get("_logged_query") != q_param:
+        st.session_state["_logged_query"] = q_param
+        if response["resultCount"] == 0:
+            log_event("search_no_results", query=q_param)
+        if sug["triggered"]:
+            log_event(
+                "suggestions_triggered",
+                query=q_param,
+                resultCount=response["resultCount"],
+                topScore=response["topScore"],
+                tiersUsed=response["tiersUsed"],
+                correctedQuery=sug["correctedQuery"],
+            )
+            for position, item in enumerate(sug["items"], start=1):
+                log_event(
+                    "suggestion_impression",
+                    query=q_param,
+                    url=item["url"],
+                    reason=item["reason"],
+                    tier=item["tier"],
+                    position=position,
+                )
+
+    safe_q = html.escape(q_param)
+    st.markdown(
+        f'<div class="section-title">Search results for "{safe_q}"</div>',
+        unsafe_allow_html=True,
+    )
+
+    # Clear message: the user's query is never silently replaced.
+    if sug["triggered"]:
+        hint = sug.get("categoryHint")
+        if hint:
+            st.markdown(
+                f"**We couldn't find \u201c{safe_q}\u201d on our site, but here "
+                f"are some {html.escape(hint)} you might like.**"
+            )
+        elif response["resultCount"] == 0:
+            st.markdown(f"**We couldn't find \u201c{safe_q}\u201d.**")
+        else:
+            st.markdown(f"**Only weak matches for \u201c{safe_q}\u201d.**")
+        if sug["correctedQuery"]:
+            corrected = sug["correctedQuery"]
+            st.markdown(
+                f"Did you mean **[{corrected}](?q={quote(corrected, safe='')})**?"
+            )
+
+    weak_with_hint = bool(sug.get("categoryHint")) and (
+        response["topScore"] < SUGGESTIONS_CONFIG["min_top_score"]
+    )
+    if not found.empty and not weak_with_hint:
+        render_primary_cards(found)
+
+    if sug["triggered"] and sug["items"]:
+        section_title = (
+            f"Other {html.escape(sug['categoryHint'])}"
+            if sug.get("categoryHint")
+            else "Suggestions for you"
+        )
+        st.markdown(
+            f'<div class="section-title">{section_title}</div>',
+            unsafe_allow_html=True,
+        )
+        st.caption(
+            "These are shops and restaurants on our site that may be what "
+            "you are looking for."
+        )
+        render_suggestion_cards(sug["items"], q_param)
+    elif sug["triggered"]:
+        st.info("No suggestions are available right now. Try browsing Categories.")
+    elif found.empty:
+        st.info("No matching pages were found. Try browsing Categories.")
+
+    st.stop()
+
+
+# ------------------------------------------------------------
 # RESULTS
 # ------------------------------------------------------------
 ai_query = str(st.query_params.get("ai", "")).strip()
 ai_note = ""
+ai_pending = False
 
 if ai_query:
-    results, ai_note = ai_search(directory, ai_query)
+    results, ai_note, ai_pending = ai_search(directory, ai_query)
     heading = f'Smart results for "{html.escape(ai_query)}"'
     selected_sub = ""
 elif selected:
@@ -1088,6 +2099,8 @@ if heading:
     st.markdown(f'<div class="section-title">{heading}</div>', unsafe_allow_html=True)
 
     if ai_query:
+        if ai_pending:
+            wait_for_ai_model()
         if ai_note:
             st.caption(ai_note)
         if st.button("Clear smart search"):
